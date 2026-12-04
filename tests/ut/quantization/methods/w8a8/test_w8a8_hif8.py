@@ -233,6 +233,31 @@ class TestHIF8Apply(TestBase):
         self.assertIsNone(matmul_kwargs["bias"])
         self.assertTrue(torch.allclose(output, matmul_out + bias))
 
+    def test_three_dim_input_is_flattened_and_restored(self):
+        method = _build_method()
+        x = torch.randn(2, self.num_tokens, self.in_features)
+        rows = 2 * self.num_tokens
+        quantized = torch.zeros(rows, self.in_features, dtype=torch.uint8)
+        scale = torch.tensor([0.25], dtype=torch.float32)
+        layer = self._layer()
+
+        with (
+            patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)) as mock_quant,
+            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(rows, self.out_features)),
+        ):
+            output = method.apply(layer, x)
+            matmul_args = torch_npu.npu_quant_matmul.call_args.args
+            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
+
+        # The kernel only takes 2-D operands here, so the leading dimensions
+        # are collapsed for the call and restored on the output.
+        self.assertEqual(mock_quant.call_args.args[0].shape, (rows, self.in_features))
+        self.assertEqual(matmul_args[0].shape, (rows, self.in_features))
+        self.assertIs(matmul_args[1], layer.weight)
+        self.assertIs(matmul_args[2], layer.weight_scale)
+        self.assertEqual(matmul_kwargs["pertoken_scale"].shape, (rows,))
+        self.assertEqual(output.shape, (2, self.num_tokens, self.out_features))
+
     def test_prepare_input_for_overlap(self):
         method = _build_method()
         x = torch.randn(self.num_tokens, self.in_features)

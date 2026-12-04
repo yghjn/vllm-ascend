@@ -30,6 +30,15 @@ shape. A dozen call sites (``ops/cv_linear.py``, ``attention/dsa_v1.py``,
 ``isinstance(..., AscendW8A8DynamicLinearMethod)`` and then re-quantize with
 the plain INT8 ``npu_dynamic_quant``; a subclass would be silently routed into
 those INT8 paths.
+
+Kernel-argument provenance, since none of it can be exercised off A5:
+``npu_quant_matmul`` with ND uint8 operands, an FP32 per-channel ``scale``, an
+FP32 ``pertoken_scale`` and ``x1_dtype == x2_dtype == torch_npu.hifloat8`` is
+the exact shape of op-plugin's own A5 test
+``test_npu_quant_matmul.py::test_npu_quant_matmul_hif8_pertoken``, and the
+no-``pertoken_scale`` variant used by the ``cast`` mode is its
+``..._hif8_perchannel`` sibling. Those two tests are why the weights stay in
+ND here (see :meth:`process_weights_after_loading`).
 """
 
 from typing import Any
@@ -57,6 +66,12 @@ HIF8_DST_TYPE_MAX_KEY = "hif8_dst_type_max"
 # ``cast``               plain dtype cast, no scale at all. The cheapest path
 #                        and the baseline the requirement calls "cast as
 #                        quantization".
+#
+# Validation status, so a reader does not assume the default is the proven one:
+# ``cast`` is the only mode that has been run on A5 end to end (it is what the
+# DeepSeek-V4.1 HiF8 prototype used for every activation, at unit scale). The
+# three scaled modes are built from documented ``npu_dynamic_quant`` behaviour
+# and op-plugin's A5 matmul tests, and have not been run on hardware here.
 HIF8_ACT_QUANT_MODES = ("dynamic_pertensor", "dynamic_pertoken", "static_pertensor", "cast")
 DEFAULT_HIF8_ACT_QUANT_MODE = "dynamic_pertensor"
 
@@ -179,13 +194,22 @@ class AscendW8A8HIF8LinearMethod(AscendLinearScheme):
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
+        # A prepared input is always 2-D: prepare_input_for_overlap declines
+        # anything else, so only the direct path has to flatten.
+        batched_shape = None
         if isinstance(x, PreparedLinearInput):
             quantized_x = x.quantized
             pertoken_scale = x.scale
             output_dtype = x.output_dtype
         else:
-            quantized_x, pertoken_scale = self._quantize_activation(x)
             output_dtype = x.dtype
+            if x.dim() > 2:
+                # npu_quant_matmul takes 2-D operands here; collapse the
+                # leading dimensions and restore them on the output, as the
+                # DeepSeek-V4.1 HiF8 prototype does on A5.
+                batched_shape = x.shape
+                x = x.reshape(-1, x.shape[-1])
+            quantized_x, pertoken_scale = self._quantize_activation(x)
 
         need_unsqz = False
         if pertoken_scale is not None and pertoken_scale.dim() == 2:
@@ -212,17 +236,31 @@ class AscendW8A8HIF8LinearMethod(AscendLinearScheme):
         )
         if need_unsqz:
             output = output.unsqueeze(dim=1)
-        # npu_quant_matmul rejects a bias on the float 8-bit paths (same
-        # limitation the W8A8FP8_DYNAMIC scheme works around).
+        if batched_shape is not None:
+            output = output.view(*batched_shape[:-1], -1)
+        # The bias is added outside the matmul, as the W8A8FP8_DYNAMIC scheme
+        # does: npu_quant_matmul mishandles a bias on the 8-bit float paths
+        # (see the TODO in w8a8fp8_dynamic.py). The DeepSeek-V4.1 HiF8
+        # prototype does pass an FP32 bias into the kernel on A5, so this is a
+        # deliberately conservative choice rather than a kernel restriction --
+        # it costs one elementwise add and cannot be wrong.
         if bias is not None:
             output = (output + bias).to(output_dtype)
         return output
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
-        # HiFloat8 weights stay in ND: the FRACTAL_NZ cast (aclnnNpuFormatCast)
-        # only covers the int8 payloads, and the float 8-bit schemes on A5 all
-        # keep ND for the same reason.
+        # HiFloat8 weights stay in ND. op-plugin's A5 HiF8 matmul tests pass
+        # plain contiguous operands with no FRACTAL_NZ cast, and the
+        # pertoken_scale variant this scheme relies on is one of them; the
+        # DeepSeek-V4.1 prototype does NZ-cast its weights, but it feeds the
+        # per-channel-only kernel configuration, so NZ-plus-pertoken_scale is a
+        # combination neither source has run. ND is the validated one.
         layer.weight_scale.data = layer.weight_scale.data.flatten()
+        # Passed to the kernel as a plain FP32 per-channel scale, matching
+        # op-plugin's HiF8 tests. The DeepSeek-V4.1 prototype instead routes it
+        # through npu_trans_quant_param; that is an open question that needs an
+        # A5 run to settle, and it only matters for performance -- the FP32 form
+        # is what the tests on hardware used.
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.flatten()
