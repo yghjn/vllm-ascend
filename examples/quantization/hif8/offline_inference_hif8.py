@@ -35,7 +35,7 @@ from pathlib import Path
 
 from vllm import LLM, SamplingParams
 
-ACT_QUANT_MODES = ("dynamic_pertensor", "dynamic_pertoken", "static_pertensor", "cast")
+ACT_QUANT_MODES = ("dynamic_pertensor", "cast")
 DESCRIPTION = "quant_model_description.json"
 
 PROMPTS = (

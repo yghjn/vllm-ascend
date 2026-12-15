@@ -94,14 +94,30 @@ python offline_inference_hif8.py --model ... --act-quant-mode cast
 | mode | activations | run on A5? |
 |---|---|---|
 | `dynamic_pertensor` | one scale per matmul input (default) | no |
-| `dynamic_pertoken` | one scale per row | no |
-| `static_pertensor` | scale fixed at 1.0, for ablation | no |
 | `cast` | plain cast, no scale | yes |
 
-`cast` is the recipe the DeepSeek-V4.1 HiF8 prototype ran on A5. The scaled
-modes are built from the documented `npu_dynamic_quant` behaviour and
-op-plugin's A5 matmul tests but have not themselves been run on hardware, so
+Both recipes are per-tensor, and there is no per-row (per-token) one. A per-row
+recipe is not in the requirement, and it is the only recipe that would need the
+kernel's `pertoken_scale` argument back -- which would force the weights out of
+`FRACTAL_NZ` (see *Weight layout*). A per-tensor scale needs no second
+argument: the scheme folds it into the per-output-channel weight scale before
+the matmul, forming the same product the kernel would form internally.
+
+`cast` is the recipe the DeepSeek-V4.1 HiF8 prototype ran on A5.
+`dynamic_pertensor` is built from the documented `npu_dynamic_quant` behaviour
+and op-plugin's A5 matmul tests but has not itself been run on hardware, so
 start a bring-up with `cast` and move to the default once it is green.
+
+## Weight layout
+
+Weights are stored in `FRACTAL_NZ`, following `weight_nz_mode` and the tree's
+usual opt-outs (`skip_weight_nz_conversion`, a k=1/n=1 shape). The cast runs on
+the loaded `[out, in]` codes and the transpose is applied to its result: that is
+the order the DeepSeek-V4.1 prototype validated on A5, and reversing the two
+changes the buffer `npu_quant_matmul` is handed. When the cast is declined the
+weight stays a plain contiguous ND buffer, which is the form op-plugin's HiF8
+matmul tests use. Both forms issue the same kernel call, because the activation
+recipe never adds a second scale argument.
 
 ## Knobs
 

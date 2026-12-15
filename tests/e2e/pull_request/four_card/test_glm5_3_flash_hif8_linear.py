@@ -163,6 +163,8 @@ class FlashHif8LinearWorker(FlashWorker):
             assert ".experts." not in name, f"{name} is an expert weight; MoE is out of scope"
             # process_weights_after_loading ran: the payload is still uint8,
             # transposed to [in, out], with one FP32 scale per output channel.
+            # The logical shape is the same whether or not the buffer under
+            # it was cast to FRACTAL_NZ, so these checks hold either way.
             weight = module.weight.data
             scale = module.weight_scale.data
             assert weight.dtype == torch.uint8, f"{name}.weight is {weight.dtype}, not uint8"

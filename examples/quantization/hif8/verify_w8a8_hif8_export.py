@@ -23,7 +23,9 @@ from pathlib import Path
 import torch
 
 QUANT_TYPE = "W8A8_HIF8"
-ACT_QUANT_MODES = ("dynamic_pertensor", "dynamic_pertoken", "static_pertensor", "cast")
+# Duplicated from the scheme on purpose: this script runs without an NPU or
+# vLLM, so it cannot import w8a8_hif8 (which imports torch_npu).
+ACT_QUANT_MODES = ("dynamic_pertensor", "cast")
 SUFFIXES = ("weight", "weight_scale", "weight_offset")
 NEVER_QUANTIZED = (".experts.", "lm_head", "vision", "visual", "mm_projector")
 # Projections that vLLM fuses into a single layer: gate_proj and up_proj
