@@ -50,15 +50,16 @@ def parallel_groups(monkeypatch):
     return group
 
 
-@pytest.mark.parametrize("size", [1, 2, 4])
-def test_hif8_kda_per_channel_scale_loading(parallel_groups, size):
-    sizes = [8, 8, 8, 4, 2, 2]
+@pytest.mark.parametrize("size,local_width", [(1, 24896), (2, 12576), (4, 6416), (8, 3336)])
+def test_hif8_kda_per_channel_scale_loading(parallel_groups, size, local_width):
+    sizes = [8192, 8192, 8192, 64, 128, 128]
     for rank in range(size):
         group = SimpleNamespace(world_size=size, rank_in_group=rank)
         layer = model_kda.PCPGlm5NextMergedColumnParallelLinear(
             3, sizes, replicated_shard_ids=(4, 5), tp_size=size, tp_group=group, bias=False, params_dtype=torch.float32
         )
         # Same plain parameter and output_dim as AscendLinearMethod.create_weights.
+        assert layer.weight.shape[0] == local_width
         scale = torch.nn.Parameter(torch.empty(layer.weight.shape[0], 1), requires_grad=False)
         scale.output_dim = 0
         expected = []

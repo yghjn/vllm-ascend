@@ -91,3 +91,88 @@ def test_reject_partial_pack(leaves, missing, tools):
     report = verifier.Report()
     verifier._check_fused_groups(desc, desc, report)
     assert len(report.errors) == 1
+
+
+@pytest.mark.parametrize("bad", ["top", "nested", "scale_inv", "fp8", "int8", "description", "weight_scale"])
+def test_preflight_before_first_shard(tmp_path, monkeypatch, tools, bad):
+    exporter, _, _ = tools
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    config = {"text_config": {"num_hidden_layers": 2}}
+    if bad in ("top", "nested"):
+        (config if bad == "top" else config["text_config"])["quantization_config"] = {"quant_method": "fp8"}
+    if bad == "description":
+        (src / "quant_model_description.json").write_text("{}")
+    (src / "config.json").write_text(json.dumps(config))
+    weight = torch.ones(4, 8, dtype=torch.bfloat16)
+    save_file({"model.layers.0.mlp.up_proj.weight": weight}, str(src / "a.safetensors"))
+    name = "model.layers.1.mlp.down_proj.weight"
+    if bad == "fp8":
+        name = "model.layers.1.self_attn.kv_b_proj.weight"
+        weight = weight.to(torch.float8_e4m3fn)
+    elif bad == "int8":
+        weight = weight.to(torch.int8)
+    elif bad in ("scale_inv", "weight_scale"):
+        name += "_scale_inv" if bad == "scale_inv" else "_scale"
+    save_file({name: weight}, str(src / "b.safetensors"))
+    monkeypatch.setattr(exporter, "to_hif8_codes", lambda *_: pytest.fail("cast before preflight"))
+    with pytest.raises(ValueError, match="BF16"):
+        exporter.export(src, dst, exporter.DEFAULT_INCLUDE, 16, "cast", 16, "cpu")
+    assert not dst.exists()
+
+
+def test_full_decoder_selection(tmp_path, monkeypatch, tools):
+    exporter, verifier, attn = tools
+    config = {
+        "text_config": {
+            "num_hidden_layers": 2,
+            "layer_types": [attn.DSA, attn.KDA],
+            "mlp_layer_types": ["dense", "sparse"],
+            "n_routed_experts": 2,
+        }
+    }
+
+    def triple(prefix):
+        return {f"model.layers.{prefix}.{leaf}_proj.weight" for leaf in ("gate", "up", "down")}
+
+    dense = triple("0.mlp")
+    shared = triple("1.mlp.shared_experts")
+    routed = triple("1.mlp.experts.0") | triple("1.mlp.experts.1")
+    attention = {
+        f"model.layers.{i}.self_attn.{leaf}.weight"
+        for i, kind in enumerate([attn.DSA, attn.KDA])
+        for leaf in attn.PROJECTIONS[kind]
+    }
+    expected = dense | shared | routed | attention
+    excluded = (
+        triple("2.mlp")
+        | triple("2.mlp.shared_experts")
+        | triple("2.mlp.experts.0")
+        | {
+            "model.layers.2.self_attn.o_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.0.self_attn.kv_b_proj.weight",
+            "model.layers.0.self_attn.indexer.wk.weight",
+            "model.layers.1.self_attn.conv1d.weight",
+            "model.visual.layers.0.mlp.up_proj.weight",
+        }
+    )
+    names = expected | excluded
+    assert exporter.select_weights(config, names) == dense
+    assert exporter.select_weights(config, names, include_shared_experts=True) == dense | shared
+    assert exporter.select_weights(config, names, (), include_all=True) == expected
+    assert exporter.select_weights(config, names, ("up_proj", "o_proj")) == {
+        n for n in dense | shared | attention if n.endswith((".up_proj.weight", ".o_proj.weight"))
+    }
+    with pytest.raises(ValueError, match="Missing"):
+        exporter.select_weights(config, names - {next(iter(shared))}, include_shared_experts=True)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps(config))
+    save_file({n: torch.ones(4, 4, dtype=torch.bfloat16) for n in names}, str(src / "model.safetensors"))
+    monkeypatch.setattr(exporter, "to_hif8_codes", lambda x, _: x.to(torch.uint8))
+    desc = exporter.export(src, dst, exporter.DEFAULT_INCLUDE, 16, "cast", 16, "cpu", include_all=True)
+    assert {n for n in names if desc[n] == "W8A8_HIF8"} == expected
+    assert all(desc[n] == "FLOAT" for n in excluded)
+    report = verifier.verify(dst)
+    assert not report.errors, report.errors

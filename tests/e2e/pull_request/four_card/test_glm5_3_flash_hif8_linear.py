@@ -1,28 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Four-card W8A8_HIF8 linear regression with synthetic Flash weights.
+"""Synthetic Flash W8A8_HIF8 TP4+EP graph regression with a floating-point MTP draft.
 
-Build on the functional Flash smoke test: the same synthetic
-nine-layer-plus-MTP checkpoint recipe, plus ``W8A8_HIF8`` recipes on the dense
-layers' MLP linears, so the scheme is selected, its uint8 weights and FP32
-per-channel scales are loaded and reshaped, and ``npu_quant_matmul`` runs with
-``x1_dtype == x2_dtype == torch_npu.hifloat8`` end to end in full-decode-only
-graph mode. Weights stay synthetic (no checkpoint download): the recipe drives
-scheme selection, the uint8 payload handling and the HiF8 matmul, so this is a
-functional regression, not an accuracy baseline.
-
-Only the dense layers' ``mlp`` linears are moved onto HiF8. MoE is out of
-scope for the scheme, and the attention projections on this model feed paths
-(``attention/dsa_v1.py``, ``ops/cv_linear.py``) that dispatch on the INT8
-dynamic scheme's type, which this scheme deliberately is not -- flipping those
-would exercise a path the scheme was not designed for.
-
-Both activation recipes are covered: ``cast`` is the mode the DeepSeek-V4.1
-HiF8 prototype ran on A5, and ``dynamic_pertensor`` is the production default,
-whose ``npu_dynamic_quant`` call has never been run on hardware here.
+Exercise all five decoder groups together for both activation recipes.
+Numerical kernel comparisons live in the one-card tests.
 """
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -45,9 +30,8 @@ from tests.e2e.pull_request.four_card.test_glm5_3_flash import (
 )
 from vllm_ascend.utils import vllm_version_is
 
-ASSETS = Path(__file__).with_name("glm53flash_assets")
+MOE_SCHEME = "AscendW8A8HIF8FusedMoEMethod"
 LOADER = "glm53flash_hif8_linear_dummy"
-PARAM_SUFFIXES = (".weight", ".weight_scale", ".weight_offset")
 SCHEME_NAME = "AscendW8A8HIF8LinearMethod"
 DST_TYPE_MAX = 16.0
 # The parametrized activation recipe reaches the spawned workers through the
@@ -62,61 +46,30 @@ HIF8_CODE_LO = 8
 HIF8_CODE_HI = 16
 
 
-def _hif8_plan() -> tuple[int, tuple[str, ...]]:
-    """Dense-layer MLP linears that the base recipe quantizes, from the assets.
-
-    Derived from the same template ``_write_model`` copies, so the two cannot
-    drift: every ``W8A8_DYNAMIC`` MLP parameter on the dense source layer
-    becomes a ``W8A8_HIF8`` one here.
-    """
-    text_config = json.loads((ASSETS / "config.json").read_text())
-    template = json.loads((ASSETS / "quant.json").read_text())
-    dense_prefix = "model.layers.0."
-    leaves = set()
-    for key, value in template.items():
-        if value != "W8A8_DYNAMIC" or not key.startswith(dense_prefix) or ".experts." in key:
-            continue
-        leaf = key[len(dense_prefix) :]
-        if not leaf.startswith("mlp."):
-            continue
-        for suffix in PARAM_SUFFIXES:
-            if leaf.endswith(suffix):
-                leaves.add(leaf[: -len(suffix)])
-                break
-    return text_config["first_k_dense_replace"], tuple(sorted(leaves))
-
-
-FIRST_K_DENSE, HIF8_LEAVES = _hif8_plan()
-HIF8_LAYERS = tuple(range(FIRST_K_DENSE))
-
-
-def _write_hif8_linear_model(destination, act_quant_mode):
-    """Write the synthetic Flash model, then move dense MLP linears to HiF8.
-
-    Mirrors what a ModelSlim W8A8_HIF8 export would declare: the recipe on each
-    quantized parameter, plus the two checkpoint-level keys the scheme reads
-    for its activation recipe.
-    """
+def _write_hif8_linear_model(destination, act_quant_mode, exporter):
     config = _write_model(destination)
     quant_path = destination / "quant_model_description.json"
-    quant = json.loads(quant_path.read_text())
-    flipped = 0
-    for layer in HIF8_LAYERS:
-        for leaf in HIF8_LEAVES:
-            for suffix in PARAM_SUFFIXES:
-                key = f"model.language_model.layers.{layer}.{leaf}{suffix}"
-                if quant.get(key) == "W8A8_DYNAMIC":
-                    quant[key] = "W8A8_HIF8"
-                    flipped += 1
-    assert flipped, "no dense MLP parameter was moved onto W8A8_HIF8; the asset recipe changed"
+    # Strip INT8 sidecars from the shared fixture, including the draft.
+    quant = {
+        key: "FLOAT" if value == "W8A8_DYNAMIC" else value
+        for key, value in json.loads(quant_path.read_text()).items()
+        if not key.endswith((".weight_scale", ".weight_offset"))
+    }
+    selected = exporter.select_weights(config, quant, include_all=True)
+    # Three projections per dense/shared MLP and per routed expert.
+    assert len(selected) == 9 * 3 + 2 * 4 + 7 * 9 + 6 * 288 * 3
+    for key in selected:
+        for suffix in ("", "_scale", "_offset"):
+            quant[key + suffix] = "W8A8_HIF8"
+    for key, value in quant.items():
+        if ".layers.9." in key or any(
+            x in key for x in (".indexer.", ".kv_b_proj.", ".mlp.gate.", ".conv1d.", "norm.weight")
+        ):
+            assert value == "FLOAT", key
     quant["hif8_act_quant_mode"] = act_quant_mode
     quant["hif8_dst_type_max"] = DST_TYPE_MAX
     quant_path.write_text(json.dumps(quant))
     return config
-
-
-def _layer_ids_of(name):
-    return {int(match) for match in re.findall(r"layers\.(\d+)", name)}
 
 
 @register_model_loader(LOADER)
@@ -136,53 +89,63 @@ class FlashHif8LinearLoader(FlashDummyLoader):
                     continue
                 seed = int.from_bytes(hashlib.sha256(f"hif8:{name}".encode()).digest()[:8], "little")
                 generator = torch.Generator(device=value.device).manual_seed(seed)
+                # Alternate signs across input channels to avoid a positive bias.
                 value.random_(HIF8_CODE_LO, HIF8_CODE_HI, generator=generator)
+                value[..., 1::2].add_(128)
 
 
 class FlashHif8LinearWorker(FlashWorker):
-    """HiF8 linear checks layered on the Flash model-path checks."""
+    """Check every HiF8 linear and routed layer on each worker."""
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
     def check_hif8_linear_paths(self):
-        assert self.check_flash_paths()
+        assert self.check_flash_paths(MOE_SCHEME)
         expected_mode = os.environ[ACT_MODE_ENV]
-        hif8_modules = []
+        expected = set()
+        for i in range(9):
+            leaves = (
+                ("fused_qkv_a_proj", "q_b_proj", "o_proj")
+                if i in (3, 7)
+                else ("in_proj_qkvbfg_a", "f_b_proj", "g_b_proj", "o_proj")
+            )
+            expected.update((i, leaf) for leaf in (*leaves, "gate_up_proj", "down_proj"))
+        assert len(expected) == 52
+        experts = set(range(3, 9))
         for name, module in self.model_runner.model.named_modules():
             method = getattr(module, "quant_method", None)
-            if method is None:
-                continue
             scheme = getattr(method, "quant_method", method)
-            if type(scheme).__name__ == SCHEME_NAME:
-                hif8_modules.append((name, module, scheme))
-        assert hif8_modules, f"no module is on {SCHEME_NAME}"
-        # Exactly the dense layers' MLP linears, and nothing from the experts.
-        assert {layer_id for name, _, _ in hif8_modules for layer_id in _layer_ids_of(name)} == set(HIF8_LAYERS)
-        for name, module, scheme in hif8_modules:
-            assert ".mlp." in name, f"{name} is on HiF8 but is not an MLP linear"
-            assert ".experts." not in name, f"{name} is an expert weight; MoE is out of scope"
-            # process_weights_after_loading ran: the payload is still uint8,
-            # transposed to [in, out], with one FP32 scale per output channel.
-            # The logical shape is the same whether or not the buffer under
-            # it was cast to FRACTAL_NZ, so these checks hold either way.
-            weight = module.weight.data
-            scale = module.weight_scale.data
-            assert weight.dtype == torch.uint8, f"{name}.weight is {weight.dtype}, not uint8"
-            assert weight.dim() == 2, f"{name}.weight is {weight.dim()}-D"
-            assert scale.dim() == 1, f"{name}.weight_scale is {scale.dim()}-D, not flattened"
-            assert scale.dtype == torch.float32, f"{name}.weight_scale is {scale.dtype}"
-            assert scale.numel() == weight.shape[1], (
-                f"{name}: {scale.numel()} scales for {weight.shape[1]} output channels"
-            )
-            assert torch.isfinite(module.weight_scale_fp32).all(), f"{name}.weight_scale_fp32 is not finite"
-            # The loader's codes survived loading, so the matmul is not fed the
-            # all-zero weights that would make the token stream meaningless.
-            assert bool((weight >= HIF8_CODE_LO).all() and (weight < HIF8_CODE_HI).all()), (
-                f"{name}.weight left the HiFloat8 code range this test fills"
-            )
-            # The checkpoint-level activation recipe reached the scheme.
-            assert scheme.act_quant_mode == expected_mode
-            assert scheme.dst_type_max == DST_TYPE_MAX
+            kind = type(scheme).__name__
+            if kind not in (SCHEME_NAME, MOE_SCHEME):
+                continue
+            assert scheme.act_quant_mode == expected_mode and scheme.dst_type_max == DST_TYPE_MAX
+            match = re.search(r"layers\.(\d+)\.", name)
+            assert match, name
+            i = int(match[1])
+            if kind == MOE_SCHEME:
+                if "w13_weight" not in module._parameters:
+                    continue
+                experts.remove(i)
+                for weight, scale in (
+                    (module.w13_weight, module.w13_weight_scale_fp32),
+                    (module.w2_weight, module.w2_weight_scale),
+                ):
+                    assert weight.dtype == torch.uint8 and weight.ndim == 3 and weight.is_contiguous(), name
+                    assert scale.shape == (weight.shape[0], weight.shape[2]) and scale.dtype == torch.float32, name
+                    assert torch.isfinite(scale).all() and (scale > 0).all(), name
+                continue
+            leaf = name.split(".")[-1]
+            expected.remove((i, leaf))
+            if leaf in ("gate_up_proj", "down_proj"):
+                assert ("shared_experts" in name) == (i >= 3), name
+            weight, scale = module.weight, module.weight_scale
+            assert weight.dtype == torch.uint8 and weight.ndim == 2, name
+            assert scale.dtype == torch.float32 and scale.shape == (weight.shape[1],), name
+            assert torch.isfinite(scale).all() and (scale > 0).all(), name
+            assert (int(weight[0, 0].item()) & 0x7F) in range(HIF8_CODE_LO, HIF8_CODE_HI), name
+        assert not expected and not experts, (expected, experts)
+        for param in self.model_runner.speculator.model.parameters():
+            assert param.dtype != torch.uint8
         return True
 
 
@@ -196,7 +159,8 @@ def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, act_quant_mode):
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"
-    config = _write_hif8_linear_model(model, act_quant_mode)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "examples/quantization/hif8"))
+    config = _write_hif8_linear_model(model, act_quant_mode, importlib.import_module("export_w8a8_hif8"))
     assert config["architectures"] == ["Glm5NextForConditionalGeneration"]
     settings = dict(
         load_format=LOADER,

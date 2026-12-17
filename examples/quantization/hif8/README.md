@@ -15,7 +15,7 @@ here rather than being a ModelSlim recipe.
 
 ```bash
 python export_w8a8_hif8.py \
-    --src  /models/GLM-5.3-Flash \
+    --src  /models/GLM-5.3-Flash-BF16 \
     --dst  /models/GLM-5.3-Flash-W8A8-HIF8
 ```
 
@@ -28,40 +28,51 @@ By default only the dense MLP projections (`mlp.gate_proj`, `mlp.up_proj`,
 `mlp.down_proj`) are quantized. Use the separate flags below for attention and
 routed experts. The LM head and multimodal tower remain unchanged.
 
-### Shared experts are opt-in
+### Full GLM-5.3-Flash decoder
 
-`mlp.shared_experts.*` is left alone by default even though it is the same
-`Glm5NextMLP` class as a dense layer's MLP, running for every token. On
-GLM-5.3-Flash it is the larger half: 1.08B parameters across the 42 MoE
-layers against the three dense layers' 0.45B. Opt in with
+Start from the **BF16** release. The native FP8 release needs a separate
+dequantization step that this tool does not implement. Before creating any
+output shards, the exporter checks both config levels, the ModelSlim
+description and every safetensors header. It rejects quantization metadata,
+FP8 payloads (even in unselected layers), inverse scales, weight scales and
+offsets. Selected floating weights may be BF16, FP16 or FP32. Use a fresh
+output directory.
 
 ```bash
-python export_w8a8_hif8.py --src ... --dst ... \
-    --include mlp.gate_proj mlp.up_proj mlp.down_proj \
-              mlp.shared_experts.gate_proj \
-              mlp.shared_experts.up_proj \
-              mlp.shared_experts.down_proj
+python export_w8a8_hif8.py \
+    --src /models/GLM-5.3-Flash-BF16 \
+    --dst /models/GLM-5.3-Flash-W8A8-HIF8 --include-all
 ```
 
-but check `megamoe_shared_expert_fusion` first (it follows
-`enable_fused_mc2 == 3`, and is off by default). When that fusion is on,
-`AscendSharedExperts` collects the shared linears' raw `weight.data` into the
-routed MoE operator's payload, and its only gate is the *routed* experts'
-quantization type -- it cannot see that the shared linears are HiF8. With
-MXFP routed experts on A5 the fusion stays enabled and would read HiFloat8
-bytes under an MXFP contract. With the INT8 routed experts in use today it is
-already disabled, so that combination is safe by coincidence rather than by
-construction, and nothing asserts it.
+The following counts refer to individual source matrices before packing
+in the 45-layer Flash BF16 checkpoint.
+
+| Selection | Dense | Shared | DSA | KDA | Routed | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| Default | 9 | 0 | 0 | 0 | 0 | 9 |
+| `--include-shared-experts` | 9 | 126 | 0 | 0 | 0 | 135 |
+| `--include-all` | 9 | 126 | 44 | 306 | 36,288 | 36,773 |
+
+`--include` replaces the default suffix list. The group flags add to that
+list. `--include-all` always includes all five groups, even with a custom
+suffix list. Shared experts use ordinary gate/up and down linears in each
+sparse layer. Keep
+`megamoe_shared_expert_fusion` disabled when using these linears.
+
+All selectors respect the decoder boundary from `text_config.num_hidden_layers`
+(or the flat config). Layer 45 is the MTP draft and stays in source precision,
+including when a custom suffix matches a draft projection. Keep the source
+config with the shards so layer indices can be checked.
 
 ### GLM-5.3-Flash routed experts
 
 ```bash
-python export_w8a8_hif8.py --src /models/GLM-5.3-Flash \
+python export_w8a8_hif8.py --src /models/GLM-5.3-Flash-BF16 \
     --dst /models/GLM-5.3-Flash-W8A8-HIF8 --include-routed-experts
 ```
 
 This adds all routed decoder experts to the selected linears. Combine it
-with `--include-dsa`, `--include-kda` and the shared expert list above as
+with `--include-dsa`, `--include-kda` and `--include-shared-experts` as
 needed. A generic `--include` suffix cannot select individual routed experts.
 The router and MTP experts keep their source precision.
 
@@ -94,7 +105,7 @@ Enable either family independently or use both flags together. These flags
 add to the default dense MLP selection or the explicit `--include` list.
 
 ```bash
-python export_w8a8_hif8.py --src /models/GLM-5.3-Flash \
+python export_w8a8_hif8.py --src /models/GLM-5.3-Flash-BF16 \
     --dst /models/GLM-5.3-Flash-W8A8-HIF8 --include-dsa --include-kda
 ```
 
@@ -108,7 +119,6 @@ selecting just one family, since explicit suffix matches still apply.
 | Flag | Layer type | Fused inputs in load order | Other projections |
 |---|---|---|---|
 | `--include-dsa` | `deepseek_sparse_attention` | `q_a_proj`, `kv_a_proj_with_mqa` | `q_b_proj`, `o_proj` |
-| `--include-routed-experts` | off | add all GLM sparse decoder experts |
 | `--include-kda` | `linear_attention` | `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj`, `g_a_proj` | `f_b_proj`, `g_b_proj`, `o_proj` |
 
 The checkpoint keeps the original names, including nested `forget_gate`
@@ -177,6 +187,7 @@ start a bring-up with `cast` and move to the default once it is green.
 
 ## Weight layout
 
+Routed GMM weights stay in contiguous ND as described above.
 Linear weights are stored in `FRACTAL_NZ`, following `weight_nz_mode` and the tree's
 usual opt-outs (`skip_weight_nz_conversion`, a k=1/n=1 shape). The cast runs on
 the loaded `[out, in]` codes and the transpose is applied to its result: that is
@@ -191,6 +202,8 @@ recipe never adds a second scale argument.
 | flag | default | meaning |
 |---|---|---|
 | `--include` | the three dense MLP projections | linear leaf names to quantize |
+| `--include-shared-experts` | off | add all three shared projections per sparse layer |
+| `--include-all` | off | include dense, shared, DSA, KDA and routed groups |
 | `--include-dsa` | off | add sparse attention projections |
 | `--include-routed-experts` | off | add all GLM sparse decoder experts |
 | `--include-kda` | off | add linear attention projections |
@@ -201,3 +214,28 @@ recipe never adds a second scale argument.
 `--weight-range` and `--dst-type-max` are different knobs that happen to share
 a default: the first scales weights at export, the second scales activations at
 runtime. Both come from the DeepSeek-V4.1 prototype and neither has been swept.
+
+## Regression checks
+
+Run from the repository root in the development environment.
+
+```bash
+python -m pytest -q tests/ut/quantization/test_hif8*export.py
+python -m pytest -q tests/ut/models/test_glm5next_kda_pcp.py -k hif8
+python -m pytest -q tests/e2e/pull_request/one_card/test_hif8_w8a8_a5.py
+python -m pytest -q tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8_linear.py
+```
+
+The CPU loader test checks every rank at TP 1, 2, 4 and 8. Q/K/V and B
+scales are sharded while both 128-channel low-rank projections are replicated.
+The local packed widths are 24,896, 12,576, 6,416 and 3,336 respectively.
+
+The single-card A5 tests use those local shapes to compare ND and NZ linear
+results against a CPU reference. They also check both ND expert GMMs with
+independent activation scales, uneven dispatch, an empty expert and an empty
+rank. These tests simulate local dimensions only.
+
+The four-card A5 test runs both activation modes on one synthetic nine-layer
+TP4+EP model with MTP. It checks 52 packed linear modules and six routed
+MoE layers together during prefill and graph decode. Real checkpoint loading,
+TP8 communication and accuracy against BF16 require separate validation.

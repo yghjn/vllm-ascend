@@ -41,18 +41,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 import torch
 
 if __package__:
     from .glm5_attention import attention_weights
-    from .glm5_moe import routed_weights
+    from .glm5_moe import mlp_weights, routed_weights
 else:
     from glm5_attention import attention_weights
-    from glm5_moe import routed_weights
+    from glm5_moe import mlp_weights, routed_weights
 
 # Divisor of max|row| that forms the per-channel weight scale, so the scaled
 # weight lands in [-WEIGHT_RANGE, WEIGHT_RANGE] rather than using HiFloat8's
@@ -133,6 +134,63 @@ def _shard_files(src: Path) -> list[Path]:
     return files
 
 
+def select_weights(
+    config: dict,
+    names: Collection[str],
+    include: tuple[str, ...] = DEFAULT_INCLUDE,
+    *,
+    include_dsa: bool = False,
+    include_kda: bool = False,
+    include_routed_experts: bool = False,
+    include_shared_experts: bool = False,
+    include_all: bool = False,
+) -> set[str]:
+    """Apply the same main-decoder boundary to suffixes and structured groups."""
+    text = config.get("text_config") or config
+    limit = text.get("num_hidden_layers") or len(text.get("mlp_layer_types") or text.get("layer_types") or [])
+
+    def main_weight(name: str) -> bool:
+        layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+        return "mtp" not in name.lower().split(".") and not (limit and layer and int(layer[1]) >= limit)
+
+    names = {name for name in names if main_weight(name)}
+    selected = {name for name in names if should_quantize(name, include)}
+    if include_all:
+        selected.update(mlp_weights(config, names, shared=False))
+    if include_all or include_shared_experts:
+        selected.update(mlp_weights(config, names, shared=True))
+    if include_all or include_dsa or include_kda:
+        selected.update(
+            attention_weights(config, names, dsa=include_all or include_dsa, kda=include_all or include_kda)
+        )
+    if include_all or include_routed_experts:
+        selected.update(routed_weights(config, names))
+    return selected
+
+
+def _source_headers(src: Path, shards: list[Path], config: dict) -> dict[str, str]:
+    from safetensors import safe_open
+
+    hint = "Expected an unquantized BF16 checkpoint. Native FP8 conversion is unsupported"
+    if (src / "quant_model_description.json").exists() or any(
+        section.get("quantization_config") for section in (config, config.get("text_config") or {})
+    ):
+        raise ValueError(f"{hint}: found quantization metadata")
+    headers = {}
+    for shard in shards:
+        with safe_open(str(shard), framework="pt") as reader:
+            for name in reader.keys():  # noqa: SIM118
+                dtype = reader.get_slice(name).get_dtype()
+                if (
+                    dtype.startswith("F8")
+                    or name.endswith(("_scale_inv", ".scale_inv", ".weight_scale", ".weight_offset"))
+                    or (name.endswith(".weight") and dtype in ("I8", "U8"))
+                ):
+                    raise ValueError(f"{hint}: {name} ({dtype}) in {shard.name}")
+                headers[name] = dtype
+    return headers
+
+
 def export(
     src: Path,
     dst: Path,
@@ -145,27 +203,33 @@ def export(
     include_dsa: bool = False,
     include_kda: bool = False,
     include_routed_experts: bool = False,
+    include_shared_experts: bool = False,
+    include_all: bool = False,
 ) -> dict:
     from safetensors import safe_open
     from safetensors.torch import save_file
 
     shards = _shard_files(src)
-    selected = set()
-    routed = set()
-    if include_dsa or include_kda or include_routed_experts:
-        names = set()
-        for shard in shards:
-            with safe_open(str(shard), framework="pt") as reader:
-                names.update(reader.keys())
-        config = json.loads((src / "config.json").read_text())
-        if include_dsa or include_kda:
-            selected.update(attention_weights(config, names, dsa=include_dsa, kda=include_kda))
-        if include_routed_experts:
-            routed = routed_weights(config, names)
-            for name in routed:
-                if name + "_scale" in names or name + "_scale_inv" in names or name + "_offset" in names:
-                    raise ValueError(f"Expected an unquantized expert source for {name}")
-            selected.update(routed)
+    path = src / "config.json"
+    config = json.loads(path.read_text()) if path.exists() else {}
+    headers = _source_headers(src, shards, config)
+    selected = select_weights(
+        config,
+        headers,
+        include,
+        include_dsa=include_dsa,
+        include_kda=include_kda,
+        include_routed_experts=include_routed_experts,
+        include_shared_experts=include_shared_experts,
+        include_all=include_all,
+    )
+    for name in selected:
+        if headers[name] not in ("BF16", "F16", "F32"):
+            raise ValueError(f"Expected floating point BF16 source weights, got {headers[name]} for {name}")
+    if not selected:
+        raise SystemExit(f"no tensor matched --include {list(include)}")
+    if src.resolve() == dst.resolve():
+        raise ValueError("Use a separate output directory")
 
     dst.mkdir(parents=True, exist_ok=True)
     description: dict[str, object] = {"group_size": 0, "metadata": {}}
@@ -178,12 +242,10 @@ def export(
             # safe_open is not a dict and has no __iter__; keys() is its API.
             for name in reader.keys():  # noqa: SIM118
                 tensor = reader.get_tensor(name)
-                if name not in selected and not should_quantize(name, include):
+                if name not in selected:
                     out_tensors[name] = tensor
                     description[name] = "FLOAT"
                     continue
-                if name in routed and tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-                    raise ValueError(f"Expected floating point expert weights, got {tensor.dtype} for {name}")
                 codes, scale = quantize_linear_weight(tensor, weight_range, device)
                 module = name[: -len(".weight")]
                 out_tensors[name] = codes
@@ -197,12 +259,6 @@ def export(
             tensor_to_file[name] = shard.name
         save_file(out_tensors, str(dst / shard.name), metadata={"format": "pt"})
         print(f"wrote {shard.name} ({len(out_tensors)} tensors)")
-
-    if not quantized:
-        raise SystemExit(
-            f"no tensor matched --include {list(include)}; nothing would be quantized. "
-            "Check the leaf names against the source checkpoint."
-        )
 
     description["hif8_act_quant_mode"] = act_quant_mode
     description["hif8_dst_type_max"] = dst_type_max
@@ -238,6 +294,10 @@ def main() -> None:
     parser.add_argument("--include-dsa", action="store_true", help="also quantize GLM-5.3 DSA projections")
     parser.add_argument("--include-kda", action="store_true", help="also quantize GLM-5.3 KDA projections")
     parser.add_argument("--include-routed-experts", action="store_true", help="quantize all GLM decoder routed experts")
+    parser.add_argument("--include-shared-experts", action="store_true", help="also quantize shared expert MLPs")
+    parser.add_argument(
+        "--include-all", action="store_true", help="include dense, shared, DSA, KDA and routed projections"
+    )
     parser.add_argument("--weight-range", type=float, default=DEFAULT_WEIGHT_RANGE)
     parser.add_argument("--act-quant-mode", default=DEFAULT_ACT_QUANT_MODE)
     parser.add_argument("--dst-type-max", type=float, default=DEFAULT_DST_TYPE_MAX)
@@ -257,6 +317,8 @@ def main() -> None:
         include_dsa=args.include_dsa,
         include_kda=args.include_kda,
         include_routed_experts=args.include_routed_experts,
+        include_all=args.include_all,
+        include_shared_experts=args.include_shared_experts,
     )
 
 
