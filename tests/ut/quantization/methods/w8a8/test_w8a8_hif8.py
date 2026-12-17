@@ -10,6 +10,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import (
     DEFAULT_HIF8_ACT_QUANT_MODE,
     DEFAULT_HIF8_DST_TYPE_MAX,
     HIF8_ACT_QUANT_MODES,
+    AscendW8A8HIF8FusedMoEMethod,
     AscendW8A8HIF8LinearMethod,
 )
 
@@ -388,8 +389,7 @@ class TestHIF8Registration(TestBase):
 
         self.assertIs(get_scheme_class("W8A8_HIF8", "linear"), AscendW8A8HIF8LinearMethod)
 
-    def test_not_registered_for_other_layer_types(self):
+    def test_registered_for_moe(self):
         from vllm_ascend.quantization.methods.registry import get_scheme_class
 
-        # MoE and attention HiFloat8 are out of scope for this change.
-        self.assertIsNone(get_scheme_class("W8A8_HIF8", "moe"))
+        self.assertIs(get_scheme_class("W8A8_HIF8", "moe"), AscendW8A8HIF8FusedMoEMethod)

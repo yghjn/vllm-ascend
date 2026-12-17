@@ -11,7 +11,7 @@ checkpoints today, which is why this lives here.
 The source model is read tensor by tensor and never instantiated: going
 through a model loader would need the whole BF16 model resident, and vLLM's
 quantization path expects an already-quantized checkpoint, so it cannot be
-used to produce one. Peak memory here is a single weight matrix.
+used to produce one. The host buffers one output shard at a time.
 
 What it writes, matching what ``AscendW8A8HIF8LinearMethod`` expects to load:
 
@@ -49,8 +49,10 @@ import torch
 
 if __package__:
     from .glm5_attention import attention_weights
+    from .glm5_moe import routed_weights
 else:
     from glm5_attention import attention_weights
+    from glm5_moe import routed_weights
 
 # Divisor of max|row| that forms the per-channel weight scale, so the scaled
 # weight lands in [-WEIGHT_RANGE, WEIGHT_RANGE] rather than using HiFloat8's
@@ -61,14 +63,9 @@ DEFAULT_WEIGHT_RANGE = 16.0
 DEFAULT_ACT_QUANT_MODE = "dynamic_pertensor"
 DEFAULT_DST_TYPE_MAX = 16.0
 
-# Linear leaves quantized by default: the dense MLP projections. MoE is out of
-# the scheme's scope, and the attention projections feed paths that dispatch on
-# the INT8 dynamic scheme's type, which this scheme deliberately is not.
 DEFAULT_INCLUDE = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
-# Never quantized, whatever --include says: expert weights (MoE is unsupported
-# and a quantized expert yields an unservable checkpoint), the LM head, and the
-# multimodal tower.
-ALWAYS_EXCLUDE = (".experts.", "lm_head", "vision", "visual", "mm_projector")
+# Generic suffix matches must never select a partial routed expert group.
+ALWAYS_EXCLUDE = (".experts.", ".mlp.gate.weight", "lm_head", "vision", "visual", "mm_projector")
 
 COPY_FILES = (
     "config.json",
@@ -147,20 +144,28 @@ def export(
     *,
     include_dsa: bool = False,
     include_kda: bool = False,
+    include_routed_experts: bool = False,
 ) -> dict:
     from safetensors import safe_open
     from safetensors.torch import save_file
 
     shards = _shard_files(src)
-    attention = set()
-    if include_dsa or include_kda:
+    selected = set()
+    routed = set()
+    if include_dsa or include_kda or include_routed_experts:
         names = set()
         for shard in shards:
             with safe_open(str(shard), framework="pt") as reader:
                 names.update(reader.keys())
-        attention = attention_weights(
-            json.loads((src / "config.json").read_text()), names, dsa=include_dsa, kda=include_kda
-        )
+        config = json.loads((src / "config.json").read_text())
+        if include_dsa or include_kda:
+            selected.update(attention_weights(config, names, dsa=include_dsa, kda=include_kda))
+        if include_routed_experts:
+            routed = routed_weights(config, names)
+            for name in routed:
+                if name + "_scale" in names or name + "_scale_inv" in names or name + "_offset" in names:
+                    raise ValueError(f"Expected an unquantized expert source for {name}")
+            selected.update(routed)
 
     dst.mkdir(parents=True, exist_ok=True)
     description: dict[str, object] = {"group_size": 0, "metadata": {}}
@@ -173,10 +178,12 @@ def export(
             # safe_open is not a dict and has no __iter__; keys() is its API.
             for name in reader.keys():  # noqa: SIM118
                 tensor = reader.get_tensor(name)
-                if name not in attention and not should_quantize(name, include):
+                if name not in selected and not should_quantize(name, include):
                     out_tensors[name] = tensor
                     description[name] = "FLOAT"
                     continue
+                if name in routed and tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                    raise ValueError(f"Expected floating point expert weights, got {tensor.dtype} for {name}")
                 codes, scale = quantize_linear_weight(tensor, weight_range, device)
                 module = name[: -len(".weight")]
                 out_tensors[name] = codes
@@ -230,6 +237,7 @@ def main() -> None:
     )
     parser.add_argument("--include-dsa", action="store_true", help="also quantize GLM-5.3 DSA projections")
     parser.add_argument("--include-kda", action="store_true", help="also quantize GLM-5.3 KDA projections")
+    parser.add_argument("--include-routed-experts", action="store_true", help="quantize all GLM decoder routed experts")
     parser.add_argument("--weight-range", type=float, default=DEFAULT_WEIGHT_RANGE)
     parser.add_argument("--act-quant-mode", default=DEFAULT_ACT_QUANT_MODE)
     parser.add_argument("--dst-type-max", type=float, default=DEFAULT_DST_TYPE_MAX)
@@ -248,6 +256,7 @@ def main() -> None:
         device=args.device,
         include_dsa=args.include_dsa,
         include_kda=args.include_kda,
+        include_routed_experts=args.include_routed_experts,
     )
 
 

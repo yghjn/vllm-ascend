@@ -24,15 +24,17 @@ import torch
 
 if __package__:
     from .glm5_attention import DSA_PACK, KDA_PACK
+    from .glm5_moe import routed_weights
 else:
     from glm5_attention import DSA_PACK, KDA_PACK
+    from glm5_moe import routed_weights
 
 QUANT_TYPE = "W8A8_HIF8"
 # Duplicated from the scheme on purpose: this script runs without an NPU or
 # vLLM, so it cannot import w8a8_hif8 (which imports torch_npu).
 ACT_QUANT_MODES = ("dynamic_pertensor", "cast")
 SUFFIXES = ("weight", "weight_scale", "weight_offset")
-NEVER_QUANTIZED = (".experts.", "lm_head", "vision", "visual", "mm_projector")
+NEVER_QUANTIZED = ("lm_head", "vision", "visual", "mm_projector")
 # Projections that vLLM fuses into a single layer: gate_proj and up_proj
 # become one gate_up_proj. get_quant_type_for_layer expands the fused prefix
 # back into its shards and raises ValueError unless every shard carries the
@@ -140,9 +142,24 @@ def verify(model: Path) -> Report:
         if name not in present:
             report.fail(f"{DESCRIPTION} names {name}, which no shard contains")
 
+    routed = {f"{module}.weight" for module in quantized_modules if ".experts." in module}
+    for name in present:
+        if ".experts." in name and name.endswith(".weight") and dtypes[name] == "U8" and name not in routed:
+            report.fail(f"{name}: uint8 expert weight without a {QUANT_TYPE} recipe")
+    if routed:
+        try:
+            expected = routed_weights(json.loads((model / "config.json").read_text()), present)
+            if routed != expected:
+                report.fail(
+                    f"Inconsistent routed expert recipes: missing {sorted(expected - routed)[:3]}, "
+                    f"unexpected {sorted(routed - expected)[:3]}"
+                )
+        except (OSError, ValueError) as exc:
+            report.fail(f"Invalid routed expert checkpoint: {exc}")
+
     for module in sorted(quantized_modules):
-        if any(token in module for token in NEVER_QUANTIZED):
-            report.fail(f"{module} is quantized but must not be (MoE, LM head and the vision tower are unsupported)")
+        if module.endswith(".mlp.gate") or any(token in module for token in NEVER_QUANTIZED):
+            report.fail(f"{module} is quantized but must not be (router, LM head and vision tower are unsupported)")
         names = {suffix: f"{module}.{suffix}" for suffix in SUFFIXES}
         missing = [name for name in names.values() if name not in present]
         if missing:
@@ -216,7 +233,7 @@ def main() -> None:
         for error in report.errors:
             print(f"  - {error}")
         sys.exit(1)
-    print("\nOK: the checkpoint matches what AscendW8A8HIF8LinearMethod loads")
+    print("\nOK: the checkpoint matches the HiF8 weight format")
 
 
 if __name__ == "__main__":

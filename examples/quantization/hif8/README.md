@@ -19,16 +19,14 @@ python export_w8a8_hif8.py \
     --dst  /models/GLM-5.3-Flash-W8A8-HIF8
 ```
 
-Reads the source tensor by tensor -- the model is never instantiated, so peak
-memory is one weight matrix. For each quantized linear it writes HiFloat8
+Reads one input tensor at a time and buffers one output shard in host memory. For each quantized linear it writes HiFloat8
 codes as `uint8 [out_features, in_features]` plus a `float32
 [out_features, 1]` per-output-channel scale, copies every other tensor
 through, and writes `quant_model_description.json`.
 
 By default only the dense MLP projections (`mlp.gate_proj`, `mlp.up_proj`,
-`mlp.down_proj`) are quantized. Expert weights, the LM head and any
-multimodal tower are never quantized: MoE is outside the scheme's scope, and a
-quantized expert produces a checkpoint that will not load.
+`mlp.down_proj`) are quantized. Use the separate flags below for attention and
+routed experts. The LM head and multimodal tower remain unchanged.
 
 ### Shared experts are opt-in
 
@@ -55,6 +53,41 @@ bytes under an MXFP contract. With the INT8 routed experts in use today it is
 already disabled, so that combination is safe by coincidence rather than by
 construction, and nothing asserts it.
 
+### GLM-5.3-Flash routed experts
+
+```bash
+python export_w8a8_hif8.py --src /models/GLM-5.3-Flash \
+    --dst /models/GLM-5.3-Flash-W8A8-HIF8 --include-routed-experts
+```
+
+This adds all routed decoder experts to the selected linears. Combine it
+with `--include-dsa`, `--include-kda` and the shared expert list above as
+needed. A generic `--include` suffix cannot select individual routed experts.
+The router and MTP experts keep their source precision.
+
+Start from an unquantized checkpoint with `mlp_layer_types` and
+`n_routed_experts` in the text config. Each sparse layer must contain
+separate `mlp.experts.<id>.{gate,up,down}_proj.weight` matrices for every
+logical expert. The exporter checks completeness across shards before
+encoding. The verifier checks the full expert set even though the runtime
+uses expert zero to resolve the scheme.
+
+The loader stacks gate then up in W13 and down in W2. For E local experts,
+hidden size H and local intermediate size I, the contiguous ND weights
+have shapes `[E,H,2I]` and `[E,I,H]` after loading. FP32 scales have shapes
+`[E,2I]` and `[E,H]`. Communication uses the original activation dtype.
+Each rank quantizes its dispatched tokens before GMM1 and the SwiGLU
+output before GMM2. In `dynamic_pertensor` mode each GMM folds its own
+scalar into the per-channel scales. In `cast` mode both use weight scales
+alone.
+
+Keep `enable_fused_mc2=0`, `combine_quant_mode=0` and dynamic EPLB disabled.
+The grouped path uses separate GMM and activation calls. On A5, compare
+both activation modes with the BF16 baseline, first on one MoE layer
+and then with expert parallelism. Include uneven routing, an empty expert
+and a rank receiving zero tokens. Check scale-down reload separately
+before relying on fault recovery.
+
 ### GLM-5.3-Flash attention projections
 
 Enable either family independently or use both flags together. These flags
@@ -75,6 +108,7 @@ selecting just one family, since explicit suffix matches still apply.
 | Flag | Layer type | Fused inputs in load order | Other projections |
 |---|---|---|---|
 | `--include-dsa` | `deepseek_sparse_attention` | `q_a_proj`, `kv_a_proj_with_mqa` | `q_b_proj`, `o_proj` |
+| `--include-routed-experts` | off | add all GLM sparse decoder experts |
 | `--include-kda` | `linear_attention` | `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj`, `g_a_proj` | `f_b_proj`, `g_b_proj`, `o_proj` |
 
 The checkpoint keeps the original names, including nested `forget_gate`
@@ -143,7 +177,7 @@ start a bring-up with `cast` and move to the default once it is green.
 
 ## Weight layout
 
-Weights are stored in `FRACTAL_NZ`, following `weight_nz_mode` and the tree's
+Linear weights are stored in `FRACTAL_NZ`, following `weight_nz_mode` and the tree's
 usual opt-outs (`skip_weight_nz_conversion`, a k=1/n=1 shape). The cast runs on
 the loaded `[out, in]` codes and the transpose is applied to its result: that is
 the order the DeepSeek-V4.1 prototype validated on A5, and reversing the two
@@ -158,6 +192,7 @@ recipe never adds a second scale argument.
 |---|---|---|
 | `--include` | the three dense MLP projections | linear leaf names to quantize |
 | `--include-dsa` | off | add sparse attention projections |
+| `--include-routed-experts` | off | add all GLM sparse decoder experts |
 | `--include-kda` | off | add linear attention projections |
 | `--weight-range` | 16 | divisor of `max|row|` forming the weight scale |
 | `--act-quant-mode` | `dynamic_pertensor` | stored in the description |
