@@ -47,6 +47,11 @@ from pathlib import Path
 
 import torch
 
+if __package__:
+    from .glm5_attention import attention_weights
+else:
+    from glm5_attention import attention_weights
+
 # Divisor of max|row| that forms the per-channel weight scale, so the scaled
 # weight lands in [-WEIGHT_RANGE, WEIGHT_RANGE] rather than using HiFloat8's
 # full (far wider) range. 16 is the value the DeepSeek-V4.1 HiF8 prototype ran
@@ -139,22 +144,36 @@ def export(
     act_quant_mode: str,
     dst_type_max: float,
     device: str,
+    *,
+    include_dsa: bool = False,
+    include_kda: bool = False,
 ) -> dict:
     from safetensors import safe_open
     from safetensors.torch import save_file
+
+    shards = _shard_files(src)
+    attention = set()
+    if include_dsa or include_kda:
+        names = set()
+        for shard in shards:
+            with safe_open(str(shard), framework="pt") as reader:
+                names.update(reader.keys())
+        attention = attention_weights(
+            json.loads((src / "config.json").read_text()), names, dsa=include_dsa, kda=include_kda
+        )
 
     dst.mkdir(parents=True, exist_ok=True)
     description: dict[str, object] = {"group_size": 0, "metadata": {}}
     tensor_to_file: dict[str, str] = {}
     quantized = 0
 
-    for shard in _shard_files(src):
+    for shard in shards:
         out_tensors: dict[str, torch.Tensor] = {}
         with safe_open(str(shard), framework="pt") as reader:
             # safe_open is not a dict and has no __iter__; keys() is its API.
             for name in reader.keys():  # noqa: SIM118
                 tensor = reader.get_tensor(name)
-                if not should_quantize(name, include):
+                if name not in attention and not should_quantize(name, include):
                     out_tensors[name] = tensor
                     description[name] = "FLOAT"
                     continue
@@ -209,6 +228,8 @@ def main() -> None:
         default=list(DEFAULT_INCLUDE),
         help="linear leaf names to quantize (default: the dense MLP projections)",
     )
+    parser.add_argument("--include-dsa", action="store_true", help="also quantize GLM-5.3 DSA projections")
+    parser.add_argument("--include-kda", action="store_true", help="also quantize GLM-5.3 KDA projections")
     parser.add_argument("--weight-range", type=float, default=DEFAULT_WEIGHT_RANGE)
     parser.add_argument("--act-quant-mode", default=DEFAULT_ACT_QUANT_MODE)
     parser.add_argument("--dst-type-max", type=float, default=DEFAULT_DST_TYPE_MAX)
@@ -225,6 +246,8 @@ def main() -> None:
         act_quant_mode=args.act_quant_mode,
         dst_type_max=args.dst_type_max,
         device=args.device,
+        include_dsa=args.include_dsa,
+        include_kda=args.include_kda,
     )
 
 

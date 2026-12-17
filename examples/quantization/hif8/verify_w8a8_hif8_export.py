@@ -22,6 +22,11 @@ from pathlib import Path
 
 import torch
 
+if __package__:
+    from .glm5_attention import DSA_PACK, KDA_PACK
+else:
+    from glm5_attention import DSA_PACK, KDA_PACK
+
 QUANT_TYPE = "W8A8_HIF8"
 # Duplicated from the scheme on purpose: this script runs without an NPU or
 # vLLM, so it cannot import w8a8_hif8 (which imports torch_npu).
@@ -33,7 +38,7 @@ NEVER_QUANTIZED = (".experts.", "lm_head", "vision", "visual", "mm_projector")
 # back into its shards and raises ValueError unless every shard carries the
 # same recipe, so a half-quantized pair passes every other check here and
 # then kills the load -- on the machine whose time costs the most.
-FUSED_GROUPS = (("gate_proj", "up_proj"),)
+FUSED_GROUPS = (("gate_proj", "up_proj"), DSA_PACK, KDA_PACK)
 DESCRIPTION = "quant_model_description.json"
 INDEX_FILE = "model.safetensors.index.json"
 
@@ -53,16 +58,14 @@ class Report:
 def _check_fused_groups(description: dict, present: dict, report: Report) -> None:
     """Flag fused linears whose checkpoint shards disagree on the recipe.
 
-    Only groups whose every member exists are checked: a model that simply
-    has no ``up_proj`` does not fuse there, and is none of this script's
-    business.
+    Recognize GLM KDA by its gate projections so ordinary QKV models are unaffected.
     """
     for group in FUSED_GROUPS:
         parents: dict[str, dict[str, str]] = {}
         for name in present:
             if not name.endswith(".weight"):
                 continue
-            module = name[: -len(".weight")]
+            module = name[: -len(".weight")].replace(".self_attn.forget_gate.", ".self_attn.")
             for leaf in group:
                 if module.endswith(f".{leaf}"):
                     parent = module[: -(len(leaf) + 1)]
@@ -70,6 +73,10 @@ def _check_fused_groups(description: dict, present: dict, report: Report) -> Non
                     break
         for parent, recipes in sorted(parents.items()):
             if len(recipes) != len(group):
+                if group == KDA_PACK and not recipes.keys() & {"b_proj", "f_a_proj", "g_a_proj"}:
+                    continue
+                if group != ("gate_proj", "up_proj") and QUANT_TYPE in recipes.values():
+                    report.fail(f"{parent}: missing fused projections {sorted(set(group) - recipes.keys())}")
                 continue
             found = set(recipes.values())
             if len(found) == 1 or QUANT_TYPE not in found:

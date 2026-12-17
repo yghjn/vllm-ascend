@@ -50,6 +50,26 @@ def parallel_groups(monkeypatch):
     return group
 
 
+@pytest.mark.parametrize("size", [1, 2, 4])
+def test_hif8_kda_per_channel_scale_loading(parallel_groups, size):
+    sizes = [8, 8, 8, 4, 2, 2]
+    for rank in range(size):
+        group = SimpleNamespace(world_size=size, rank_in_group=rank)
+        layer = model_kda.PCPGlm5NextMergedColumnParallelLinear(
+            3, sizes, replicated_shard_ids=(4, 5), tp_size=size, tp_group=group, bias=False, params_dtype=torch.float32
+        )
+        # Same plain parameter and output_dim as AscendLinearMethod.create_weights.
+        scale = torch.nn.Parameter(torch.empty(layer.weight.shape[0], 1), requires_grad=False)
+        scale.output_dim = 0
+        expected = []
+        for sid, width in enumerate(sizes):
+            values = torch.arange(width, dtype=torch.float32).reshape(-1, 1) + 100 * sid
+            layer.weight_loader(scale, values, sid)
+            expected.append(values if sid in (4, 5) else values.chunk(size)[rank])
+            assert layer.tp_rank == rank
+        torch.testing.assert_close(scale, torch.cat(expected))
+
+
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 def test_pcp_merged_projection_loads_heads_and_replicates_low_rank_shards(parallel_groups, loader_name, rank):

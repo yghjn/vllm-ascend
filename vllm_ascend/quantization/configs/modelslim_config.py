@@ -178,6 +178,7 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+        "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -703,6 +704,26 @@ class AscendModelSlimConfig(QuantizationConfig):
             quant_types.append(self.quant_description.get(key) if key is not None else None)
         # Missing descriptions retain the ordinary packed-layer validation.
         return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
+
+    def has_glm5_kda_recipe(self, prefix: str) -> bool:
+        """Opt in each KDA linear independently, including replicated gate shards."""
+        mapping = UPDATED_PACKED_MODULES_MAPPING["glm5_next"]
+        parent, _, leaf = prefix.rpartition(".")
+        shards = mapping.get(leaf, [leaf])
+
+        def map_prefix(name: str) -> str:
+            return self.quant_prefix_mapper("glm5_next", name)
+
+        # Older descriptions can omit every BF16 shard. If any shard is
+        # described, use the same completeness and consistency checks as loading.
+        prefixes = [map_prefix(f"{parent}.{shard}") for shard in shards]
+        missing = [name for name in prefixes if not self._has_quant_weight(name)]
+        if len(missing) == len(prefixes):
+            return False
+        if missing:
+            # Unlike Gemma's tied K/V projection, KDA needs all six weights.
+            raise KeyError(missing[0] + ".weight")
+        return get_quant_type_for_layer(self.quant_description, prefix, mapping, prefix_mapper=map_prefix) is not None
 
     def _has_quant_weight(self, prefix: str) -> bool:
         if _find_quant_description_key(self.quant_description, prefix) is not None:

@@ -55,6 +55,39 @@ bytes under an MXFP contract. With the INT8 routed experts in use today it is
 already disabled, so that combination is safe by coincidence rather than by
 construction, and nothing asserts it.
 
+### GLM-5.3-Flash attention projections
+
+Enable either family independently or use both flags together. These flags
+add to the default dense MLP selection or the explicit `--include` list.
+
+```bash
+python export_w8a8_hif8.py --src /models/GLM-5.3-Flash \
+    --dst /models/GLM-5.3-Flash-W8A8-HIF8 --include-dsa --include-kda
+```
+
+The exporter reads `layer_types` from `config.json` (under `text_config` when
+present). It checks the requested weights across all shard headers before
+encoding any tensor. Missing projections, unknown layer types and ambiguous
+names fail the export. Decoder indices beyond the list, including MTP, are
+excluded from these flags. Avoid a broad `--include self_attn.o_proj` when
+selecting just one family, since explicit suffix matches still apply.
+
+| Flag | Layer type | Fused inputs in load order | Other projections |
+|---|---|---|---|
+| `--include-dsa` | `deepseek_sparse_attention` | `q_a_proj`, `kv_a_proj_with_mqa` | `q_b_proj`, `o_proj` |
+| `--include-kda` | `linear_attention` | `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj`, `g_a_proj` | `f_b_proj`, `g_b_proj`, `o_proj` |
+
+The checkpoint keeps the original names, including nested `forget_gate`
+projections. All members of a fused group must use one recipe. The KDA
+loader shards Q/K/V/b scales with their output channels and replicates
+the complete f_a and g_a scales on every rank. A missing or FLOAT recipe
+for an entire KDA input projection leaves it in BF16.
+
+These options only change linear projections. DSA uses the native projection
+path for HiF8. The indexer, `kv_b_proj`, KDA convolutions and recurrent state
+keep their original precision. Check prefill and decode separately on A5
+against the BF16 baseline in step 3, including TP=1 and the target TP size.
+
 ## 2. Verify (anywhere -- no NPU, no vLLM)
 
 ```bash
@@ -63,7 +96,7 @@ python verify_w8a8_hif8_export.py --model /models/GLM-5.3-Flash-W8A8-HIF8
 
 Checks the result against what the runtime scheme loads: dtypes, the
 `[out, 1]` scale shape, that the recipe and the shards name the same tensors,
-that nothing forbidden got quantized, that fused projection pairs agree on
+that nothing forbidden got quantized, that fused projection groups agree on
 the recipe, that the codes are not all zero, and
 that the index covers every tensor. Run this before spending an A5 slot --
 each check is a failure that would otherwise appear as a confusing load error
@@ -124,6 +157,8 @@ recipe never adds a second scale argument.
 | flag | default | meaning |
 |---|---|---|
 | `--include` | the three dense MLP projections | linear leaf names to quantize |
+| `--include-dsa` | off | add sparse attention projections |
+| `--include-kda` | off | add linear attention projections |
 | `--weight-range` | 16 | divisor of `max|row|` forming the weight scale |
 | `--act-quant-mode` | `dynamic_pertensor` | stored in the description |
 | `--dst-type-max` | 16 | activation clamp, stored in the description |
