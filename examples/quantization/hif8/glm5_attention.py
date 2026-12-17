@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
+
+import regex as re
 
 DSA = "deepseek_sparse_attention"
 KDA = "linear_attention"

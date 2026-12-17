@@ -207,7 +207,7 @@ recipe never adds a second scale argument.
 | `--include-dsa` | off | add sparse attention projections |
 | `--include-routed-experts` | off | add all GLM sparse decoder experts |
 | `--include-kda` | off | add linear attention projections |
-| `--weight-range` | 16 | divisor of `max|row|` forming the weight scale |
+| `--weight-range` | 16 | divisor of `max(abs(row))` forming the weight scale |
 | `--act-quant-mode` | `dynamic_pertensor` | stored in the description |
 | `--dst-type-max` | 16 | activation clamp, stored in the description |
 

@@ -41,11 +41,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 from collections.abc import Collection, Iterable
 from pathlib import Path
 
+import regex as re
 import torch
 
 if __package__:

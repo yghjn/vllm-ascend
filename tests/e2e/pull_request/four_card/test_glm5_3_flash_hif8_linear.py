@@ -10,11 +10,11 @@ import hashlib
 import importlib
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 import pytest
+import regex as re
 import torch
 from vllm import SamplingParams
 from vllm.model_executor.model_loader import register_model_loader
