@@ -1068,16 +1068,16 @@ class TestQuantPrefixMapper(TestBase):
         prefix = "model.layers.0.self_attn"
         packed = f"{prefix}.in_proj_qkvbfg_a"
         config = AscendModelSlimConfig({})
-        self.assertFalse(config.has_glm5_kda_recipe(packed))
+        self.assertFalse(config.has_glm5_kda_hif8_recipe(packed))
         leaves = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj", "g_a_proj")
         description = {f"language_model.{prefix}.{leaf}.weight": "W8A8_HIF8" for leaf in leaves}
         description[f"language_model.{prefix}.forget_gate.f_b_proj.weight"] = "W8A8_HIF8"
         description[f"language_model.{prefix}.g_b_proj.weight"] = "FLOAT"
         config = AscendModelSlimConfig(description)
         config.apply_vllm_mapper(Glm5NextForCausalLM.hf_to_vllm_mapper)
-        self.assertTrue(config.has_glm5_kda_recipe(packed))
-        self.assertTrue(config.has_glm5_kda_recipe(f"{prefix}.f_b_proj"))
-        self.assertFalse(config.has_glm5_kda_recipe(f"{prefix}.g_b_proj"))
+        self.assertTrue(config.has_glm5_kda_hif8_recipe(packed))
+        self.assertTrue(config.has_glm5_kda_hif8_recipe(f"{prefix}.f_b_proj"))
+        self.assertFalse(config.has_glm5_kda_hif8_recipe(f"{prefix}.g_b_proj"))
         config._update_packed_modules_mapping("glm5_next_text")
         self.assertEqual(
             get_quant_type_for_layer(
@@ -1088,10 +1088,41 @@ class TestQuantPrefixMapper(TestBase):
         v_key = f"language_model.{prefix}.v_proj.weight"
         config.quant_description[v_key] = "FLOAT"
         with self.assertRaises(ValueError):
-            config.has_glm5_kda_recipe(packed)
+            config.has_glm5_kda_hif8_recipe(packed)
         del config.quant_description[v_key]
         with self.assertRaises(KeyError):
-            config.has_glm5_kda_recipe(packed)
+            config.has_glm5_kda_hif8_recipe(packed)
+
+    def test_glm5_kda_ignores_non_hif8_recipes_per_linear(self):
+        prefix = "model.layers.0.self_attn"
+        packed = f"{prefix}.in_proj_qkvbfg_a"
+        leaves = ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")
+        for recipes in (
+            ["FLOAT"] * 6,
+            ["W8A8_DYNAMIC"] * 6,
+            ["FLOAT", "W8A8_DYNAMIC"],
+            ["FLOAT", "W8A8_DYNAMIC"] * 3,
+        ):
+            with self.subTest(recipes=recipes):
+                desc = {f"{prefix}.{leaf}.weight": recipe for leaf, recipe in zip(leaves, recipes)}
+                desc[f"{prefix}.f_b_proj.weight"] = "W8A8_HIF8"
+                desc[f"{prefix}.g_b_proj.weight"] = "W8A8_DYNAMIC"
+                config = AscendModelSlimConfig(desc)
+                self.assertFalse(config.has_glm5_kda_hif8_recipe(packed))
+                self.assertTrue(config.has_glm5_kda_hif8_recipe(f"{prefix}.f_b_proj"))
+                self.assertFalse(config.has_glm5_kda_hif8_recipe(f"{prefix}.g_b_proj"))
+
+    def test_glm5_kda_hif8_in_last_shard_requires_complete_pack(self):
+        prefix = "model.layers.0.self_attn"
+        packed = f"{prefix}.in_proj_qkvbfg_a"
+        # Bare ModelSlim keys are valid too. Do not decide from q_proj alone.
+        desc = {f"{prefix}.g_a_proj": "W8A8_HIF8"}
+        with self.assertRaisesRegex(KeyError, "q_proj"):
+            AscendModelSlimConfig(desc).has_glm5_kda_hif8_recipe(packed)
+        for leaf in ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj"):
+            desc[f"{prefix}.{leaf}.weight"] = "W8A8_DYNAMIC"
+        with self.assertRaisesRegex(ValueError, "in_proj_qkvbfg_a"):
+            AscendModelSlimConfig(desc).has_glm5_kda_hif8_recipe(packed)
 
     def test_glm5_multimodal_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"

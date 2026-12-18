@@ -705,25 +705,27 @@ class AscendModelSlimConfig(QuantizationConfig):
         # Missing descriptions retain the ordinary packed-layer validation.
         return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
 
-    def has_glm5_kda_recipe(self, prefix: str) -> bool:
-        """Opt in each KDA linear independently, including replicated gate shards."""
+    def has_glm5_kda_hif8_recipe(self, prefix: str) -> bool:
+        """Validate only KDA linears that explicitly opt into HiF8."""
         mapping = UPDATED_PACKED_MODULES_MAPPING["glm5_next"]
         parent, _, leaf = prefix.rpartition(".")
         shards = mapping.get(leaf, [leaf])
+        recipes = {}
+        for shard in shards:
+            name = self.quant_prefix_mapper("glm5_next", f"{parent}.{shard}")
+            key = _find_quant_description_key(self.quant_description, name)
+            recipes[name] = self.quant_description[key] if key is not None else None
 
-        def map_prefix(name: str) -> str:
-            return self.quant_prefix_mapper("glm5_next", name)
-
-        # Older descriptions can omit every BF16 shard. If any shard is
-        # described, use the same completeness and consistency checks as loading.
-        prefixes = [map_prefix(f"{parent}.{shard}") for shard in shards]
-        missing = [name for name in prefixes if not self._has_quant_weight(name)]
-        if len(missing) == len(prefixes):
+        # Legacy descriptions can omit BF16 shards or use unrelated recipes.
+        if "W8A8_HIF8" not in recipes.values():
             return False
-        if missing:
-            # Unlike Gemma's tied K/V projection, KDA needs all six weights.
-            raise KeyError(missing[0] + ".weight")
-        return get_quant_type_for_layer(self.quant_description, prefix, mapping, prefix_mapper=map_prefix) is not None
+        # A packed HiF8 linear needs every shard, including the replicated gates.
+        for name, recipe in recipes.items():
+            if recipe is None:
+                raise KeyError(name + ".weight")
+        if any(recipe != "W8A8_HIF8" for recipe in recipes.values()):
+            raise ValueError(f"Inconsistent HiF8 quantization for {prefix}: {recipes}")
+        return True
 
     def _has_quant_weight(self, prefix: str) -> bool:
         if _find_quant_description_key(self.quant_description, prefix) is not None:
