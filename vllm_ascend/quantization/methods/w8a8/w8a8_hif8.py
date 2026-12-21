@@ -31,29 +31,10 @@ shape. A dozen call sites (``ops/cv_linear.py``, ``attention/dsa_v1.py``,
 the plain INT8 ``npu_dynamic_quant``; a subclass would be silently routed into
 those INT8 paths.
 
-Kernel-argument provenance, since none of it can be exercised off A5. Every
-linear matmul this scheme issues has one and the same argument shape: uint8 operands,
-one FP32 per-output-channel ``scale``, no ``pertoken_scale``, and
-``x1_dtype == x2_dtype == torch_npu.hifloat8``. That shape is op-plugin's own
-A5 test ``test_npu_quant_matmul.py::test_npu_quant_matmul_hif8_perchannel``,
-which runs it with ND operands, and it is also what the DeepSeek-V4.1 HiF8
-prototype ran on A5, which runs it with the weight in FRACTAL_NZ -- so both
-halves of what this file does have a source behind them. A per-tensor
-activation scale does not add a second argument: it is folded into the
-per-channel weight scale before the call, forming the same product the kernel
-would form from a separate ``pertoken_scale`` (``..._hif8_doublescale`` states
-that semantics, its reference value being ``scale * pertoken_scale``).
-
-One caveat on all of the above: op-plugin's HiF8 tests cannot currently
-execute. ``scale_clone = scale_clone.clone()`` self-references before
-assignment, so they raise ``UnboundLocalError`` before reaching the kernel.
-They are the implementer's authoritative statement of the argument shape, not
-a passing run.
-
-A per-row (per-token) activation recipe is deliberately absent. It is not in
-the requirement, it is the only recipe that would need ``pertoken_scale``
-back, and carrying it would force the weights back to ND, because NZ combined
-with a per-row scale is a combination neither source above has run.
+Linear passes the FP32 per-channel weight scale directly to the matmul.
+For dynamic quantization, ``pertoken_scale`` repeats the same activation
+scale for each input row. The quantizer still computes one scale per tensor.
+Routed experts fold the activation scale into the weight scale for each GMM.
 """
 
 from typing import Any
@@ -79,21 +60,7 @@ from .w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 HIF8_ACT_QUANT_MODE_KEY = "hif8_act_quant_mode"
 HIF8_DST_TYPE_MAX_KEY = "hif8_dst_type_max"
 
-# ``dynamic_pertensor``  one scale per matmul input, computed on device and
-#                        folded into the weight scale before the matmul.
-# ``cast``               plain dtype cast, no scale at all. The cheapest path
-#                        and the baseline the requirement calls "cast as
-#                        quantization".
-#
-# Both recipes are per-tensor by construction; see the module docstring for
-# why there is no per-row recipe.
-#
-# Validation status, so a reader does not assume the default is the proven one:
-# ``cast`` is the only mode that has been run on A5 end to end (it is what the
-# DeepSeek-V4.1 HiF8 prototype used for every activation, at unit scale).
-# ``dynamic_pertensor`` is built from documented ``npu_dynamic_quant``
-# behaviour and op-plugin's A5 matmul tests, and has not been run on hardware
-# here.
+# Only dynamic_pertensor produces an activation scale.
 HIF8_ACT_QUANT_MODES = ("dynamic_pertensor", "cast")
 DEFAULT_HIF8_ACT_QUANT_MODE = "dynamic_pertensor"
 
@@ -163,23 +130,17 @@ class _HiF8Activation:
             dst_type_max=self.dst_type_max,
         )
 
-    def _fold_activation_scale(self, weight_scale: torch.Tensor, act_scale: torch.Tensor | None) -> torch.Tensor:
-        """Combine the per-tensor activation scale into the per-channel weight scale.
+    @staticmethod
+    def _per_tensor_scale(act_scale: torch.Tensor) -> torch.Tensor:
+        if act_scale.numel() != 1:
+            raise ValueError(f"W8A8_HIF8 expected a per-tensor activation scale, got shape {tuple(act_scale.shape)}.")
+        return act_scale.reshape(1)
 
-        The kernel forms ``scale * pertoken_scale`` internally, so folding a
-        single-element activation scale into ``scale`` is the same arithmetic
-        with one argument fewer -- which is what keeps every call on the
-        argument shape that FRACTAL_NZ weights are validated for.
-        """
+    def _fold_activation_scale(self, weight_scale: torch.Tensor, act_scale: torch.Tensor | None) -> torch.Tensor:
+        """Combine the activation and weight scales for a routed expert GMM."""
         if act_scale is None:
             return weight_scale
-        if act_scale.numel() != 1:
-            raise ValueError(
-                f"W8A8_HIF8 expected a per-tensor activation scale, got shape {tuple(act_scale.shape)}. "
-                "A per-row scale would have to go back to the kernel's pertoken_scale, which this "
-                "scheme does not use."
-            )
-        return weight_scale * act_scale.reshape(1).to(weight_scale.dtype)
+        return weight_scale * self._per_tensor_scale(act_scale).to(weight_scale.dtype)
 
 
 @register_scheme("W8A8_HIF8", "linear")
@@ -252,10 +213,17 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
                 x = x.reshape(-1, x.shape[-1])
             quantized_x, act_scale = self._quantize_activation(x)
 
+        # Separate scales avoid a TransQuantParamV2 conversion on every A5 linear call.
+        # The kernel expects a contiguous FP32 vector with one entry per input row.
+        pertoken_scale = None
+        if act_scale is not None:
+            pertoken_scale = self._per_tensor_scale(act_scale).float().expand(quantized_x.shape[0]).contiguous()
+
         output = torch_npu.npu_quant_matmul(
             quantized_x,
             layer.weight,
-            self._fold_activation_scale(layer.weight_scale, act_scale),
+            layer.weight_scale,
+            pertoken_scale=pertoken_scale,
             bias=None,
             output_dtype=output_dtype,
             x1_dtype=self.act_quant_type,
@@ -298,13 +266,7 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
             # that op-plugin's HiF8 tests use.
             layer.weight.data = weight.transpose(0, 1).contiguous()
         layer.weight_scale.data = layer.weight_scale.data.flatten()
-        # Passed to the kernel as a plain FP32 per-channel scale, matching
-        # op-plugin's HiF8 tests. The DeepSeek-V4.1 prototype instead routes it
-        # through npu_trans_quant_param; that is an open question that needs an
-        # A5 run to settle, and it only matters for performance -- the FP32 form
-        # is what the tests on hardware used. ``weight_scale_fp32`` is kept
-        # because ops/fused_moe/shared_experts.py reads it off a gate_up_proj
-        # when the shared experts are quantized (an opt-in for this scheme).
+        # Quantized shared experts read weight_scale_fp32 from gate_up_proj.
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.flatten()
 

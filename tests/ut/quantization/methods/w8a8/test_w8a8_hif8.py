@@ -79,8 +79,6 @@ class TestHIF8Options(TestBase):
             self.assertEqual(method.act_quant_mode, mode)
 
     def test_only_per_tensor_recipes_exist(self):
-        # A per-row recipe would need the kernel's pertoken_scale back, which
-        # would force the weights out of FRACTAL_NZ. See the module docstring.
         self.assertEqual(HIF8_ACT_QUANT_MODES, ("dynamic_pertensor", "cast"))
 
     def test_custom_dst_type_max(self):
@@ -137,7 +135,7 @@ class TestHIF8Params(TestBase):
 
 
 class TestHIF8Apply(TestBase):
-    """T3: both activation paths reach the kernel with the one argument shape."""
+    """Check the scale arguments for dynamic quantization and plain casts."""
 
     out_features = 256
     in_features = 128
@@ -149,7 +147,7 @@ class TestHIF8Apply(TestBase):
         layer.weight_scale = torch.full((self.out_features,), 2.0, dtype=torch.float32)
         return layer
 
-    def test_dynamic_pertensor_folds_the_scale(self):
+    def test_dynamic_pertensor_passes_separate_scales(self):
         method = _build_method({"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 16})
         x = torch.randn(self.num_tokens, self.in_features)
         quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
@@ -169,13 +167,11 @@ class TestHIF8Apply(TestBase):
         self.assertEqual(quant_kwargs["quant_mode"], "pertensor")
         self.assertEqual(quant_kwargs["dst_type"], torch_npu.hifloat8)
         self.assertEqual(quant_kwargs["dst_type_max"], 16.0)
-        # The per-tensor activation scale is folded into the per-channel weight
-        # scale, so the kernel gets one scale and no pertoken_scale at all.
-        self.assertNotIn("pertoken_scale", matmul_kwargs)
-        folded = matmul_args[2]
-        self.assertEqual(folded.shape, (self.out_features,))
-        self.assertEqual(folded.dtype, torch.float32)
-        self.assertTrue(torch.allclose(folded, layer.weight_scale * 0.25))
+        self.assertIs(matmul_args[2], layer.weight_scale)
+        torch.testing.assert_close(layer.weight_scale, torch.full((self.out_features,), 2.0, dtype=torch.float32))
+        pertoken_scale = matmul_kwargs["pertoken_scale"]
+        self.assertTrue(pertoken_scale.is_contiguous())
+        torch.testing.assert_close(pertoken_scale, torch.full((self.num_tokens,), 0.25, dtype=torch.float32))
         self.assertEqual(matmul_kwargs["x1_dtype"], torch_npu.hifloat8)
         self.assertEqual(matmul_kwargs["x2_dtype"], torch_npu.hifloat8)
         self.assertIsNone(matmul_kwargs["bias"])
@@ -187,7 +183,7 @@ class TestHIF8Apply(TestBase):
         layer = self._layer()
 
         with (
-            patch("torch_npu.npu_dtype_cast", return_value=quantized) as mock_cast,
+            patch("torch_npu.npu_dtype_cast", return_value=quantized, create=True) as mock_cast,
             patch("torch_npu.npu_dynamic_quant") as mock_quant,
             patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)),
         ):
@@ -197,13 +193,11 @@ class TestHIF8Apply(TestBase):
 
         mock_quant.assert_not_called()
         mock_cast.assert_called_once_with(x, torch_npu.hifloat8)
-        self.assertNotIn("pertoken_scale", matmul_kwargs)
-        # No activation scale to fold, so the loaded scale goes in as it is.
+        self.assertIsNone(matmul_kwargs.get("pertoken_scale"))
         self.assertIs(matmul_args[2], layer.weight_scale)
 
     def test_per_row_activation_scale_is_refused(self):
-        # Nothing produces one today; the guard is what keeps a future per-row
-        # recipe from silently broadcasting into the per-channel scale.
+        # Only the matmul argument has one entry per row. The quantizer must return a single scale.
         method = _build_method()
         x = torch.randn(self.num_tokens, self.in_features)
         quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
@@ -256,10 +250,8 @@ class TestHIF8Apply(TestBase):
         self.assertEqual(mock_quant.call_args.args[0].shape, (rows, self.in_features))
         self.assertEqual(matmul_args[0].shape, (rows, self.in_features))
         self.assertIs(matmul_args[1], layer.weight)
-        # The scale is per output channel whatever the row count is -- the
-        # flattening does not reach it.
-        self.assertEqual(matmul_args[2].shape, (self.out_features,))
-        self.assertNotIn("pertoken_scale", matmul_kwargs)
+        self.assertIs(matmul_args[2], layer.weight_scale)
+        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], torch.full((rows,), 0.25, dtype=torch.float32))
         self.assertEqual(output.shape, (2, self.num_tokens, self.out_features))
 
     def test_prepare_input_for_overlap(self):
@@ -273,19 +265,36 @@ class TestHIF8Apply(TestBase):
         self.assertIs(prepared.scale, scale)
         self.assertEqual(prepared.output_dtype, x.dtype)
 
-    def test_prepared_input_scale_is_folded_too(self):
+    def test_prepared_input_reuses_quantized_data_and_expands_scale(self):
         method = _build_method()
         quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        prepared = PreparedLinearInput(quantized, torch.tensor([0.5], dtype=torch.float32), torch.bfloat16)
+        prepared = PreparedLinearInput(quantized, torch.tensor(0.5, dtype=torch.bfloat16), torch.bfloat16)
         layer = self._layer()
 
-        with patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)):
+        with (
+            patch("torch_npu.npu_dynamic_quant") as mock_quant,
+            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)),
+        ):
             method.apply(layer, prepared)
             matmul_args = torch_npu.npu_quant_matmul.call_args.args
             matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
 
-        self.assertNotIn("pertoken_scale", matmul_kwargs)
-        self.assertTrue(torch.allclose(matmul_args[2], layer.weight_scale * 0.5))
+        mock_quant.assert_not_called()
+        self.assertIs(matmul_args[0], quantized)
+        self.assertIs(matmul_args[2], layer.weight_scale)
+        self.assertEqual(matmul_kwargs["output_dtype"], torch.bfloat16)
+        torch.testing.assert_close(
+            matmul_kwargs["pertoken_scale"], torch.full((self.num_tokens,), 0.5, dtype=torch.float32)
+        )
+
+    def test_prepared_input_rejects_per_row_scale(self):
+        method = _build_method()
+        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
+        prepared = PreparedLinearInput(quantized, torch.ones(self.num_tokens), torch.bfloat16)
+        with patch("torch_npu.npu_quant_matmul") as matmul:
+            with self.assertRaisesRegex(ValueError, "per-tensor activation scale"):
+                method.apply(self._layer(), prepared)
+            matmul.assert_not_called()
 
     def test_prepare_input_for_overlap_skips_3d(self):
         method = _build_method()
