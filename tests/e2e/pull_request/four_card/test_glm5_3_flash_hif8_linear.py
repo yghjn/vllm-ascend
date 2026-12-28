@@ -7,10 +7,7 @@ Numerical kernel comparisons live in the one-card tests.
 """
 
 import hashlib
-import importlib
 import json
-import os
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +18,7 @@ from vllm.model_executor.model_loader import register_model_loader
 
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.four_card.test_glm5_3_flash import (
+    NUM_LAYERS,
     NUM_SPECULATIVE_TOKENS,
     OUTPUT_TOKENS,
     TP_SIZE,
@@ -34,9 +32,6 @@ MOE_SCHEME = "AscendW8A8HIF8FusedMoEMethod"
 LOADER = "glm53flash_hif8_linear_dummy"
 SCHEME_NAME = "AscendW8A8HIF8LinearMethod"
 DST_TYPE_MAX = 16.0
-# The parametrized activation recipe reaches the spawned workers through the
-# environment, the same way this test's HCCL settings do.
-ACT_MODE_ENV = "VLLM_ASCEND_TEST_HIF8_ACT_QUANT_MODE"
 # HiFloat8 codes 8..15 decode to +1.0 .. +1.875: the 4-bit "dot" field is 1, so
 # the exponent is 0 and the low three bits are the mantissa. They avoid the
 # zero codes (0, 128) and the saturating codes (111, 239), so the matmul sees
@@ -46,26 +41,41 @@ HIF8_CODE_LO = 8
 HIF8_CODE_HI = 16
 
 
-def _write_hif8_linear_model(destination, act_quant_mode, exporter):
+def _write_hif8_linear_model(destination, act_quant_mode):
+    """Build a ModelSlim description for the shared nine-layer Flash fixture."""
     config = _write_model(destination)
     quant_path = destination / "quant_model_description.json"
-    # Strip INT8 sidecars from the shared fixture, including the draft.
-    quant = {
-        key: "FLOAT" if value == "W8A8_DYNAMIC" else value
-        for key, value in json.loads(quant_path.read_text()).items()
-        if not key.endswith((".weight_scale", ".weight_offset"))
-    }
-    selected = exporter.select_weights(config, quant, include_all=True)
-    # Three projections per dense/shared MLP and per routed expert.
-    assert len(selected) == 9 * 3 + 2 * 4 + 7 * 9 + 6 * 288 * 3
-    for key in selected:
-        for suffix in ("", "_scale", "_offset"):
-            quant[key + suffix] = "W8A8_HIF8"
-    for key, value in quant.items():
-        if ".layers.9." in key or any(
-            x in key for x in (".indexer.", ".kv_b_proj.", ".mlp.gate.", ".conv1d.", "norm.weight")
-        ):
-            assert value == "FLOAT", key
+    template = json.loads(quant_path.read_text())
+    # The shared fixture already describes dense, shared and routed MLPs.
+    # Keep the MTP draft floating point, without quantization parameters.
+    draft = f"model.language_model.layers.{NUM_LAYERS}."
+    quant = {}
+    for key, value in template.items():
+        if key.startswith(draft):
+            if not key.endswith((".weight_scale", ".weight_offset")):
+                quant[key] = "FLOAT"
+        else:
+            quant[key] = "W8A8_HIF8" if value == "W8A8_DYNAMIC" else value
+
+    dsa = ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj")
+    kda = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "b_proj",
+        "forget_gate.f_a_proj",
+        "g_a_proj",
+        "forget_gate.f_b_proj",
+        "g_b_proj",
+        "o_proj",
+    )
+    for i, layer_type in enumerate(config["text_config"]["layer_types"]):
+        projections = dsa if layer_type == "deepseek_sparse_attention" else kda
+        for leaf in projections:
+            key = f"model.language_model.layers.{i}.self_attn.{leaf}.weight"
+            assert quant[key] == "FLOAT"
+            for suffix in ("", "_scale", "_offset"):
+                quant[key + suffix] = "W8A8_HIF8"
     quant["hif8_act_quant_mode"] = act_quant_mode
     quant["hif8_dst_type_max"] = DST_TYPE_MAX
     quant_path.write_text(json.dumps(quant))
@@ -99,11 +109,10 @@ class FlashHif8LinearWorker(FlashWorker):
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
-    def check_hif8_linear_paths(self):
+    def check_hif8_linear_paths(self, expected_mode):
         assert self.check_flash_paths(MOE_SCHEME)
-        expected_mode = os.environ[ACT_MODE_ENV]
         expected = set()
-        for i in range(9):
+        for i in range(NUM_LAYERS):
             leaves = (
                 ("fused_qkv_a_proj", "q_b_proj", "o_proj")
                 if i in (3, 7)
@@ -111,7 +120,7 @@ class FlashHif8LinearWorker(FlashWorker):
             )
             expected.update((i, leaf) for leaf in (*leaves, "gate_up_proj", "down_proj"))
         assert len(expected) == 52
-        experts = set(range(3, 9))
+        experts = set(range(3, NUM_LAYERS))
         for name, module in self.model_runner.model.named_modules():
             method = getattr(module, "quant_method", None)
             scheme = getattr(method, "quant_method", method)
@@ -155,12 +164,10 @@ def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, act_quant_mode):
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "HCCL_BUFFSIZE": "400",
-        ACT_MODE_ENV: act_quant_mode,
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "examples/quantization/hif8"))
-    config = _write_hif8_linear_model(model, act_quant_mode, importlib.import_module("export_w8a8_hif8"))
+    config = _write_hif8_linear_model(model, act_quant_mode)
     assert config["architectures"] == ["Glm5NextForConditionalGeneration"]
     settings = dict(
         load_format=LOADER,
@@ -199,7 +206,7 @@ def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, act_quant_mode):
         "cudagraph_capture_sizes": [6, 12, 24],
     }
     with VllmRunner(str(model), **settings) as runner:
-        assert runner.model.collective_rpc("check_hif8_linear_paths") == [True] * TP_SIZE
+        assert runner.model.collective_rpc("check_hif8_linear_paths", args=(act_quant_mode,)) == [True] * TP_SIZE
         params = SamplingParams(temperature=0, max_tokens=OUTPUT_TOKENS, ignore_eos=True, detokenize=False)
         # 127/128/129 straddle the input and chunk boundaries.
         for lengths in ((128,), (127, 128, 129)):

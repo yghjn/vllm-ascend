@@ -1073,7 +1073,12 @@ class TestQuantPrefixMapper(TestBase):
         description = {f"language_model.{prefix}.{leaf}.weight": "W8A8_HIF8" for leaf in leaves}
         description[f"language_model.{prefix}.forget_gate.f_b_proj.weight"] = "W8A8_HIF8"
         description[f"language_model.{prefix}.g_b_proj.weight"] = "FLOAT"
-        config = AscendModelSlimConfig(description)
+        config = AscendModelSlimConfig.from_config({"quant_method": "ascend"})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / MODELSLIM_CONFIG_FILENAME
+            path.write_text(json.dumps(description))
+            config.maybe_update_config(directory)
+            self.assertEqual(json.loads(path.read_text()), description)
         config.apply_vllm_mapper(Glm5NextForCausalLM.hf_to_vllm_mapper)
         self.assertTrue(config.has_glm5_kda_hif8_recipe(packed))
         self.assertTrue(config.has_glm5_kda_hif8_recipe(f"{prefix}.f_b_proj"))
